@@ -281,7 +281,7 @@ mod translated {
         let nan = ["XCL_RECOMP_NO_CFG", "XCL_RECOMP_NO_EXEC_PROOF", "XCL_RECOMP_NO_QUAD_READS", "XCL_RECOMP_NO_PAGE_GROUPS", "XCL_RECOMP_NO_ACCESSOR_SHRINK", "XCL_RECOMP_NO_COMPACT_ACCESS", "XCL_RECOMP_NO_LOAD_LOOP", "XCL_RECOMP_NO_GROUP_FOLD", "XCL_RECOMP_NO_KEPT_PAGES", "XCL_RECOMP_NO_KEPT_PAGES_OUTLINED", "XCL_RECOMP_NO_LONE_LOADS", "XCL_RECOMP_NO_OUTLINE", "XCL_RECOMP_NO_PRIM9", "XCL_RECOMP_NO_LANE_INDEPENDENT", "XCL_RECOMP_D16_HALF_BITS"].iter().filter(|v| std::env::var_os(v).is_some()).fold(nan.to_string(), |s, v| format!("{s}\0{v}"));
         // AMD's driver rejects the outlined compute programs (issue #20): their HLSL is other
         // HLSL, so their containers must not be read as the outlined ones
-        let nan = if super::is_amd() && std::env::var_os("XCL_RECOMP_OUTLINE_MIN_INSTS").is_none() {
+        let nan = if super::no_outline_amd_here() {
             format!("{nan}\0no-outline-amd")
         } else {
             nan
@@ -1124,6 +1124,18 @@ pub fn is_amd() -> bool {
     ADAPTER_VENDOR.load(std::sync::atomic::Ordering::Relaxed) == 0x1002
 }
 
+/// Whether a compute program's memory functions stay in line on an adapter of `vendor` when
+/// `XCL_RECOMP_OUTLINE_MIN_INSTS` is not set: AMD's driver rejects the outlined form (issue #20),
+/// so the default is off there and on everywhere else. The threshold, when set, overrides it.
+pub fn no_outline_amd(vendor: u32, min_insts_set: bool) -> bool {
+    vendor == 0x1002 && !min_insts_set
+}
+
+/// [`no_outline_amd`] for this adapter and the current environment.
+pub fn no_outline_amd_here() -> bool {
+    no_outline_amd(ADAPTER_VENDOR.load(std::sync::atomic::Ordering::Relaxed), std::env::var_os("XCL_RECOMP_OUTLINE_MIN_INSTS").is_some())
+}
+
 pub fn wave32_only(wave_min: u32, wave_max: u32) -> bool {
     !(wave_min <= 64 && wave_max >= 64)
 }
@@ -1269,6 +1281,14 @@ mod shader_cache_tests {
         assert!(packed_dxil_fallback(101, 10, 0, giant).is_none());
         assert!(packed_dxil_fallback(giant, giant - 1, 10, 0).is_none());
         assert!(packed_dxil_fallback(usize::MAX, usize::MAX / 2, 10, giant).is_none());
+    }
+
+    #[test]
+    fn amd_outlining_is_off_unless_the_threshold_is_set() {
+        assert!(no_outline_amd(0x1002, false), "AMD's driver rejects the outlined compute programs");
+        assert!(!no_outline_amd(0x1002, true), "XCL_RECOMP_OUTLINE_MIN_INSTS overrides the default");
+        assert!(!no_outline_amd(0x10de, false), "NVIDIA keeps outlining");
+        assert!(!no_outline_amd(0, false), "an unknown vendor keeps the old default");
     }
 
     #[test]

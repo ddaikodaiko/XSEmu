@@ -1074,7 +1074,7 @@ fn outline_from(insts: usize) -> bool {
     // AMD's D3D12 shader compiler (`amdxc64.dll`) fails with `Unknown pointer operation
     // encountered during ParseAddress` / `0x887a0020` on DXC-compiled `[noinline]` outlined
     // memory functions, unless `XCL_RECOMP_OUTLINE_MIN_INSTS` explicitly forces outlining.
-    if super::pso::is_amd() && std::env::var_os("XCL_RECOMP_OUTLINE_MIN_INSTS").is_none() {
+    if super::pso::no_outline_amd_here() {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             crate::xlog_info!("Recompiler: shader outlining is off on AMD (the driver rejects outlined compute programs; XCL_RECOMP_OUTLINE_MIN_INSTS overrides)");
