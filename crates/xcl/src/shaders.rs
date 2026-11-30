@@ -677,7 +677,24 @@ fn coverage(agg: &Agg, order: &[String], ks: &[usize]) -> Vec<(usize, usize)> {
     ks.iter().map(|&k| (k, max_rank.iter().filter(|&&r| r <= k).count())).collect()
 }
 
+/// Note the adapter vendor the title would run on, without creating a device. `xcl shaders`
+/// translates HLSL before any D3D12 device exists, and the recompiler chooses AMD-specific forms
+/// (no shader outlining, the float-compare guards) from the vendor; without this the precompiled
+/// cache would be made with the unknown-vendor forms and the title would compile everything again
+/// (or, on AMD, hit the driver's `ParseAddress` removal on an outlined program).
+fn note_adapter_vendor() {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, IDXGIFactory6, DXGI_CREATE_FACTORY_FLAGS};
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) else { return };
+        let sel = crate::gpu::adapter::Selector::from_env_or("auto");
+        if let Some((_, desc)) = crate::gpu::adapter::candidates(&factory, &sel).into_iter().next() {
+            crate::gpu::recomp::pso::set_adapter_vendor(desc.VendorId);
+        }
+    }
+}
+
 pub fn run(path: &Path, args: &[String]) -> i32 {
+    note_adapter_vendor();
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|v| v.parse::<usize>().ok());
     let top = opt("--top").unwrap_or(60);
     let json = args.iter().any(|a| a == "--json");
@@ -758,7 +775,10 @@ impl Pipelines {
         unsafe {
             let factory: IDXGIFactory6 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(|e| e.to_string())?;
             let sel = crate::gpu::adapter::Selector::from_env_or("auto");
-            let (adapter, _) = crate::gpu::adapter::candidates(&factory, &sel).into_iter().next().ok_or_else(|| crate::gpu::adapter::no_match(&factory, &sel))?;
+            let (adapter, desc) = crate::gpu::adapter::candidates(&factory, &sel).into_iter().next().ok_or_else(|| crate::gpu::adapter::no_match(&factory, &sel))?;
+            // the same vendor the title's device would set (`real::init`): the recompiler's
+            // AMD-specific forms are chosen from it, and this path creates a device without it
+            crate::gpu::recomp::pso::set_adapter_vendor(desc.VendorId);
             let dev = crate::gpu::agility::create_device(&adapter, D3D_FEATURE_LEVEL_12_0).map_err(|e| e.to_string())?;
             let most = std::env::var("XCL_PIPELINE_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(4usize).max(1);
             Ok(Pipelines { dev, signatures: Mutex::new(Default::default()), made: AtomicUsize::new(0), refused: AtomicUsize::new(0), running: (Mutex::new(0), std::sync::Condvar::new()), most })
