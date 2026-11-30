@@ -1075,6 +1075,10 @@ fn outline_from(insts: usize) -> bool {
     // encountered during ParseAddress` / `0x887a0020` on DXC-compiled `[noinline]` outlined
     // memory functions, unless `XCL_RECOMP_OUTLINE_MIN_INSTS` explicitly forces outlining.
     if super::pso::is_amd() && std::env::var_os("XCL_RECOMP_OUTLINE_MIN_INSTS").is_none() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::xlog_info!("Recompiler: shader outlining is off on AMD (the driver rejects outlined compute programs; XCL_RECOMP_OUTLINE_MIN_INSTS overrides)");
+        }
         return false;
     }
     insts >= std::env::var("XCL_RECOMP_OUTLINE_MIN_INSTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1024)
