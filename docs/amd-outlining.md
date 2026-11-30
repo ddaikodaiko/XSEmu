@@ -47,6 +47,21 @@ Expected: the log line above, no `ParseAddress`, no device removal. A/B with
 `XCL_RECOMP_OUTLINE_MIN_INSTS=1024` to see the removal again (and to measure
 what outlining costs or saves on that driver).
 
+## If you want outlining back on AMD
+
+The crash is in the outlined form, not in outlining as a goal. Before paying
+the cost of no outlining, try the other forms (each is in the translated
+cache's identity, so a run never mixes them):
+
+```
+XCL_RECOMP_OUTLINE_MIN_INSTS=1024 XCL_RECOMP_OUTLINE_RESULTS=out
+XCL_RECOMP_OUTLINE_MIN_INSTS=1024 XCL_RECOMP_OUTLINE_NESTED=flat
+XCL_RECOMP_OUTLINE_MIN_INSTS=1024 XCL_RECOMP_OUTLINE_ATOMICS=none
+```
+
+If one survives `xcl warm-up --full` and a game run, the AMD default can be
+that form instead of off; the rule lives in `pso::no_outline_amd`.
+
 ## Testing on NVIDIA / Intel
 
 The default is unchanged (outlining on). `xcl shaders` now sets the adapter
