@@ -90,20 +90,24 @@ pub(super) unsafe fn commit_memory(a: usize, len: usize) -> bool {
 
 /// Commit `page` if it is a lazy one, with its contents (true: it was).
 unsafe fn commit(page: usize) -> bool {
-    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
-    let Some(&from) = g.get(&page) else { return false };
-    if !commit_memory(page, PAGE) {
-        return false;
+    {
+        let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
+        let Some(&from) = g.get(&page) else { return false };
+        if !commit_memory(page, PAGE) {
+            return false;
+        }
+        crate::memmap::committed(page, PAGE, PAGE_READWRITE);
+        if from != 0 && super::physical::used(from) {
+            std::ptr::copy_nonoverlapping(from as *const u8, page as *mut u8, PAGE);
+            crate::eh::note_guest_write("physical page copy filled on first use", page, PAGE);
+        }
+        g.remove(&page);
     }
-    crate::memmap::committed(page, PAGE, PAGE_READWRITE);
+    // the `LAZY` lock is let go before the sparse state: `sparse::before_execute` holds that
+    // state and asks `is_lazy`, so the fault handler must not take the two the other way round
     if crate::gpu::uma::get().is_some_and(|u| u.is_sparse(page)) {
         crate::hle::d3d12x::sparse::committed(page, PAGE);
     }
-    if from != 0 && super::physical::used(from) {
-        std::ptr::copy_nonoverlapping(from as *const u8, page as *mut u8, PAGE);
-        crate::eh::note_guest_write("physical page copy filled on first use", page, PAGE);
-    }
-    g.remove(&page);
     true
 }
 
@@ -164,6 +168,39 @@ unsafe fn allows(access: usize, at: usize) -> bool {
 pub(crate) fn mark(page: usize, from: Option<usize>) {
     install();
     LAZY.write().unwrap_or_else(|e| e.into_inner()).insert(page, from.unwrap_or(0));
+}
+
+/// `[a, a + n)` is committed logically, but its pages are committed on first use (with what
+/// `from` holds then, None: zeros). A page that already waits for a first use keeps the source it
+/// had.
+pub(crate) fn mark_range(a: usize, n: usize, from: Option<usize>) {
+    if n == 0 {
+        return;
+    }
+    install();
+    // a page already committed (a second commit of the same range) must not become lazy again:
+    // its contents would no longer be copied to the GPU
+    let committed = unsafe { crate::memmap::committed_runs(a, n) };
+    let mut g = LAZY.write().unwrap_or_else(|e| e.into_inner());
+    let mut page = a & !(PAGE - 1);
+    let end = a.saturating_add(n);
+    while page < end {
+        if g.contains_key(&page) || !committed.iter().any(|&(start, end)| page >= start && page < end) {
+            g.entry(page).or_insert(from.unwrap_or(0));
+        }
+        page += PAGE;
+    }
+}
+
+/// `[a, a + n)` is decommitted or released: its pages wait for no first use any more. Pages that
+/// were used (and so are not in the map) are left alone.
+pub(crate) fn forget(a: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let start = a & !(PAGE - 1);
+    let end = a.saturating_add(n);
+    LAZY.write().unwrap_or_else(|e| e.into_inner()).retain(|&page, _| page < start || page >= end);
 }
 
 /// Whether `page` waits for its first use.
@@ -255,6 +292,22 @@ mod tests {
             assert!(commit_memory(r, PAGE));
             std::ptr::write_volatile(r as *mut u32, 7);
             assert_eq!(std::ptr::read_volatile(r as *const u32), 7);
+            VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
+        }
+    }
+
+    /// A range is lazy page by page; forgetting a part of it leaves the rest waiting, and the
+    /// first use of a page takes it out of the map.
+    #[test]
+    fn a_range_is_lazy_until_it_is_forgotten() {
+        unsafe {
+            let r = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) as usize;
+            mark_range(r + PAGE / 2, 2 * PAGE, None);
+            assert!(is_lazy(r) && is_lazy(r + PAGE) && is_lazy(r + 2 * PAGE));
+            forget(r + PAGE, PAGE);
+            assert!(is_lazy(r) && !is_lazy(r + PAGE) && is_lazy(r + 2 * PAGE));
+            assert_eq!(std::ptr::read_volatile((r + 8) as *const u32), 0);
+            assert!(!is_lazy(r), "used");
             VirtualFree(r as *mut c_void, 0, MEM_RELEASE);
         }
     }

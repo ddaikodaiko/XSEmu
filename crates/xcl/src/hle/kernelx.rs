@@ -266,11 +266,33 @@ const MEM_CONSOLE_LARGE_PAGES: u32 = 0x2000_0000;
 
 /// Commit `[a, a + n)` of a sparse window (the title's reservations there) and give it video
 /// memory (`d3d12x::sparse`).
+///
+/// The decision the unified-memory split makes here: a sparse page is *reserved* for the title at
+/// once, but its system-RAM backing is committed on the CPU's first access
+/// (`XCL_SPARSE_LAZY_COMMIT`, `lazy`) and its video-memory tile only when the GPU first uses it
+/// (`XCL_SPARSE_LAZY_TILES`, `d3d12x::sparse`). A commit the title never touches – the usual
+/// case for render targets and depth buffers placed in its own pages – therefore costs neither
+/// RAM nor commit charge, and a page the GPU never reads or writes costs no video memory either.
+/// Pages the CPU does write become RAM and, if the GPU reads them, a tile as well.
+pub(crate) fn lazy_sparse_commits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_SPARSE_LAZY_COMMIT").map_or(true, |v| v != "0"))
+}
+
 unsafe fn commit_sparse(a: usize, n: usize, p: u32) -> *mut c_void {
-    let q = mem::VirtualAlloc(a as *const c_void, n, mem::MEM_COMMIT, sanitize_protect(p));
+    let protect = sanitize_protect(p);
+    // only a plain read-write commit is deferred: write-combined and protected pages keep the
+    // protection the title asked for at the call
+    if protect == mem::PAGE_READWRITE && lazy_sparse_commits() {
+        lazy::mark_range(a, n, None);
+        crate::hle::d3d12x::sparse::committed(a, n);
+        crate::memmap::committed(a, n, protect);
+        return a as *mut c_void;
+    }
+    let q = mem::VirtualAlloc(a as *const c_void, n, mem::MEM_COMMIT, protect);
     if !q.is_null() {
         crate::hle::d3d12x::sparse::committed(q as usize, n);
-        crate::memmap::committed(a, n, sanitize_protect(p));
+        crate::memmap::committed(a, n, protect);
     }
     q
 }
@@ -660,6 +682,9 @@ pub unsafe extern "system" fn VirtualFree(addr: *mut c_void, size: usize, t: u32
         };
         if n > 0 {
             physical::title_freed(a, n, "VirtualFree");
+            // the pages wait for no first use any more before the sparse state lets their video
+            // memory go (a commit there again marks them lazy again)
+            lazy::forget(a, n);
             // sparse first: under its lock, so no copy of CPU writes to video memory reads the
             // pages while they go (the submit thread's copy faulted on them)
             crate::hle::d3d12x::sparse::decommitted(a, n);
@@ -750,6 +775,8 @@ pub unsafe extern "system" fn VirtualAllocEx(proc_: HANDLE, addr: *const c_void,
 }
 
 pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p: u32, old: *mut u32) -> BOOL {
+    // a page whose RAM waits for its first access has to exist before Windows can protect it
+    lazy::ensure(addr as usize, size);
     let ok = mem::VirtualProtect(addr, size, sanitize_protect(p), old);
     if ok != 0 {
         crate::memmap::protected(addr as usize, size, sanitize_protect(p));
@@ -758,6 +785,9 @@ pub unsafe extern "system" fn VirtualProtect(addr: *const c_void, size: usize, p
 }
 
 pub unsafe extern "system" fn VirtualProtectEx(proc_: HANDLE, addr: *const c_void, size: usize, p: u32, old: *mut u32) -> BOOL {
+    if proc_ == thr::GetCurrentProcess() {
+        lazy::ensure(addr as usize, size);
+    }
     let ok = mem::VirtualProtectEx(proc_, addr, size, sanitize_protect(p), old);
     if ok != 0 && proc_ == thr::GetCurrentProcess() {
         crate::memmap::protected(addr as usize, size, sanitize_protect(p));

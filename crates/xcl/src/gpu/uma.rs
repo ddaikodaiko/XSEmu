@@ -172,12 +172,23 @@ struct Inner {
     reserved: BTreeSet<usize>,
 }
 
+/// `XCL_SPARSE_LAZY_TILES=0`: every tile of a sparse reservation gets video memory when its pages
+/// are committed, as before. Default: a tile is mapped when the GPU first uses it (a CPU write
+/// that is not zeros, a placement, a GPU command write, or a view by address shaders can store
+/// through) – the video-memory half of the unified-memory split. The RAM half is
+/// `kernelx::lazy_sparse_commits`.
+pub fn lazy_tiles() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("XCL_SPARSE_LAZY_TILES").map_or(true, |v| v != "0"))
+}
+
 #[derive(Default)]
 struct SparseRanges {
     ranges: (BTreeMap<usize, usize>, BTreeMap<usize, usize>),
     used_bytes: usize,
     /// reservations (their starts) whose tiles get video memory when it is first needed, not
-    /// when they are committed (`sparse_set_lazy`, `d3d12x::sparse`)
+    /// when they are committed (`d3d12x::sparse`). Every reservation is here unless
+    /// `XCL_SPARSE_LAZY_TILES=0`.
     lazy: BTreeSet<usize>,
 }
 
@@ -185,12 +196,18 @@ impl SparseRanges {
     fn take(&mut self, lo: usize, hi: usize, size: usize, align: usize, single_window: bool) -> Option<usize> {
         let at = take_sparse_in(&mut self.ranges, lo, hi, size, align, single_window)?;
         self.used_bytes += size;
+        if lazy_tiles() {
+            self.lazy.insert(at);
+        }
         Some(at)
     }
 
     fn take_top(&mut self, lo: usize, hi: usize, size: usize, align: usize) -> Option<usize> {
         let at = take_sparse_top(&mut self.ranges, lo, hi, size, align)?;
         self.used_bytes += size;
+        if lazy_tiles() {
+            self.lazy.insert(at);
+        }
         Some(at)
     }
 }
@@ -341,6 +358,14 @@ impl Uma {
     /// (window 0 holds 32-bit-addressed descriptor heaps + buffers + XMem, windows 1..2 hold
     /// large title reservations and overflow), and window 3 as a smaller committed coherent
     /// window (`OpenExistingHeapFromAddress`) for per-draw arguments and CPU readback buffers.
+    ///
+    /// The placement policy: memory the CPU authors and the GPU only reads (XMem graphics
+    /// allocations, title GPU heaps, upload and readback buffers) is system RAM – window 3 or the
+    /// CPU pages of a sparse reservation, which the GPU reads through a tile. Memory only the GPU
+    /// uses (render targets, depth buffers, UAV and sampled textures) is video memory. A sparse
+    /// reservation is the middle ground: its pages are reserved at once, its RAM is committed on
+    /// the CPU's first access (`kernelx::lazy_sparse_commits`) and its tiles only when the GPU
+    /// uses them (`lazy_tiles`).
     pub fn for_runtime(size: usize) -> Option<Uma> {
         Self::for_runtime_with(size, RUNTIME_COMMITTED_CAP)
     }
@@ -551,6 +576,8 @@ impl Uma {
 
     /// The sparse reservation starting at `p` gets video memory for its tiles when it is first
     /// needed (`d3d12x::sparse`: a lazy heap), until it is released. False: none starts there.
+    /// (Reservations are marked when they are made unless `XCL_SPARSE_LAZY_TILES=0`; this marks
+    /// one that was made before the switch was known.)
     pub fn sparse_set_lazy(&self, p: usize) -> bool {
         let mut g = self.sparse_free.lock().unwrap();
         g.ranges.1.contains_key(&p) && {
@@ -567,23 +594,29 @@ impl Uma {
 
     /// The bytes of the sparse reservation starting at `p` (it is gone after this).
     pub fn sparse_release(&self, p: usize) -> Option<usize> {
-        let mut g = self.sparse_free.lock().unwrap();
-        let size = g.ranges.1.remove(&p)?;
-        g.lazy.remove(&p);
-        g.used_bytes -= size;
-        let free = &mut g.ranges.0;
-        let (mut start, mut len) = (p, size);
-        if let Some((&o, &l)) = free.range(..p).next_back() {
-            if o + l == p {
-                free.remove(&o);
-                start = o;
+        let size = {
+            let mut g = self.sparse_free.lock().unwrap();
+            let size = g.ranges.1.remove(&p)?;
+            g.lazy.remove(&p);
+            g.used_bytes -= size;
+            let free = &mut g.ranges.0;
+            let (mut start, mut len) = (p, size);
+            if let Some((&o, &l)) = free.range(..p).next_back() {
+                if o + l == p {
+                    free.remove(&o);
+                    start = o;
+                    len += l;
+                }
+            }
+            if let Some(l) = free.remove(&(p + size)) {
                 len += l;
             }
-        }
-        if let Some(l) = free.remove(&(p + size)) {
-            len += l;
-        }
-        free.insert(start, len);
+            free.insert(start, len);
+            size
+        };
+        // the lock is let go first: the fault handler takes `LAZY` before this state, so this
+        // order (state, then `LAZY`) would be the other way round
+        crate::hle::kernelx::lazy::forget(p, size);
         Some(size)
     }
 
@@ -1096,6 +1129,11 @@ pub fn get() -> Option<&'static Uma> {
                         sparse_n * 4,
                         u.size() >> 20,
                         u.base()
+                    );
+                    crate::xlog_info!(
+                        "UMA policy: memory the CPU authors and the GPU reads is system RAM (the coherent window, or a sparse page's CPU view); GPU-only resources (render targets, depth, UAV and sampled textures) are video memory. A sparse reservation commits RAM on the CPU's first access ({}) and maps a video-memory tile when the GPU first uses it ({})",
+                        if crate::hle::kernelx::lazy_sparse_commits() { "default; XCL_SPARSE_LAZY_COMMIT=0 commits at once" } else { "off: committed at once (XCL_SPARSE_LAZY_COMMIT)" },
+                        if lazy_tiles() { "default; XCL_SPARSE_LAZY_TILES=0 maps all at the commit" } else { "off: all mapped at the commit (XCL_SPARSE_LAZY_TILES)" }
                     );
                 }
                 None => crate::xlog_warn!("UMA: could not reserve {mb} MB at a 4 GiB-aligned address – plain allocations"),

@@ -387,8 +387,6 @@ impl Settled {
 
 /// committed tiles without video memory now (`Lazy::tiles`), for those that do not hold the state
 static LAZY_TILES: AtomicU64 = AtomicU64::new(0);
-/// lazy heaps made so far (`alloc_diverted`): a commit asks `gpu::uma` for them once there is one
-static LAZY_HEAPS: AtomicU64 = AtomicU64::new(0);
 /// times a tile became lazy (`Settled`)
 static LAZY_BORN: AtomicU64 = AtomicU64::new(0);
 /// the device's tiled resources are below tier 2 (`open`): a tile without video memory does not
@@ -425,7 +423,7 @@ fn store_views() -> bool {
 
 /// The parts of the pages of `[a, a + n)` that lie in lazy heaps: (start, end), by address.
 fn lazy_parts(a: usize, n: usize) -> Vec<(usize, usize)> {
-    if LAZY_HEAPS.load(Ordering::Acquire) == 0 || NO_LAZY.load(Ordering::Acquire) {
+    if NO_LAZY.load(Ordering::Acquire) {
         return Vec::new();
     }
     let (start, end) = page_span(a, n);
@@ -1516,9 +1514,23 @@ impl State {
     }
 }
 
+/// Commit `[a, a + n)` of a sparse window for the CPU on first access when the memory policy says
+/// so (`XCL_SPARSE_LAZY_COMMIT`); false: the caller commits it now. This is the RAM half of the
+/// unified-memory split: a page the title commits but never touches costs no RAM and no commit
+/// charge. The video-memory half is `committed`: a tile is mapped only for what the GPU uses
+/// (`XCL_SPARSE_LAZY_TILES`).
+unsafe fn commit_cpu_lazily(a: usize, n: usize) -> bool {
+    if !crate::hle::kernelx::lazy_sparse_commits() {
+        return false;
+    }
+    crate::hle::kernelx::lazy::mark_range(a, n, None);
+    committed(a, n);
+    true
+}
+
 /// Allocate a zeroed, write-watched block in the sparse VRAM windows (never straddling a
-/// 4 GiB window boundary when `size <= 4 GiB`). Commits the CPU pages and maps VRAM tiles
-/// (or queues them until the D3D12 device exists). Returns `(address, rounded_size)`.
+/// 4 GiB window boundary when `size <= 4 GiB`). Commits the CPU pages (on first use by default)
+/// and maps VRAM tiles for what the GPU uses. Returns `(address, rounded_size)`.
 pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
     reclaim_released_blocks();
     if !accepts_allocations() {
@@ -1526,11 +1538,13 @@ pub unsafe fn alloc(size: usize, align: usize) -> Option<(usize, usize)> {
     }
     let u = crate::gpu::uma::get()?;
     let (addr, rounded) = u.sparse_alloc(size, align)?;
-    if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
-        u.sparse_release(addr);
-        return None;
+    if !commit_cpu_lazily(addr, rounded) {
+        if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            u.sparse_release(addr);
+            return None;
+        }
+        committed(addr, rounded);
     }
-    committed(addr, rounded);
     Some((addr, rounded))
 }
 
@@ -1541,48 +1555,46 @@ pub unsafe fn alloc_in(window: usize, size: usize, align: usize) -> Option<(usiz
     reclaim_released_blocks();
     let u = crate::gpu::uma::get()?;
     let (addr, rounded) = u.sparse_alloc_in(window, size, align)?;
-    if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
-        u.sparse_release(addr);
-        return None;
+    if !commit_cpu_lazily(addr, rounded) {
+        if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            u.sparse_release(addr);
+            return None;
+        }
+        committed(addr, rounded);
     }
-    committed(addr, rounded);
     Some((addr, rounded))
 }
 
 /// `alloc` for a GPU heap of the title's that the coherent window did not take (`kernelx`:
 /// `XCL_COHERENT_HEAPS_MAX_MB`, a window without room). Such a heap came from window 3 and needs
 /// nothing of window 0: it is taken from the top of windows 1+ (`Uma::sparse_alloc_top`;
-/// `XCL_SPARSE_DIVERTED_TOP=0`: as `alloc`, window 0 first). And it is lazy (`Lazy`: its tiles
-/// get video memory when it is first needed; `XCL_SPARSE_LAZY_TILES=0`: all of them at the
-/// commit, as `alloc`). Both are logged with the first such heap.
+/// `XCL_SPARSE_DIVERTED_TOP=0`: as `alloc`, window 0 first). Its tiles get video memory when first
+/// needed, like every sparse reservation (`XCL_SPARSE_LAZY_TILES=0`: all at the commit). The
+/// switches are logged with the first such heap.
 pub unsafe fn alloc_diverted(size: usize, align: usize) -> Option<(usize, usize)> {
-    static SWITCHES: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    static SWITCHES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static SAID: AtomicBool = AtomicBool::new(false);
-    let (lazy, top) = *SWITCHES.get_or_init(|| {
-        let on = |name: &str| std::env::var(name).map_or(true, |v| v != "0");
-        (on("XCL_SPARSE_LAZY_TILES"), on("XCL_SPARSE_DIVERTED_TOP"))
-    });
+    let top = *SWITCHES.get_or_init(|| std::env::var("XCL_SPARSE_DIVERTED_TOP").map_or(true, |v| v != "0"));
     reclaim_released_blocks();
     if !accepts_allocations() {
         return None;
     }
     let u = crate::gpu::uma::get()?;
     let (addr, rounded) = if top { u.sparse_alloc_top(size, align)? } else { u.sparse_alloc(size, align)? };
-    if lazy && u.sparse_set_lazy(addr) {
-        LAZY_HEAPS.fetch_add(1, Ordering::AcqRel);
+    if !commit_cpu_lazily(addr, rounded) {
+        if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
+            u.sparse_release(addr);
+            return None;
+        }
+        committed(addr, rounded);
     }
-    if VirtualAlloc(addr as *const c_void, rounded, MEM_COMMIT, PAGE_READWRITE).is_null() {
-        u.sparse_release(addr);
-        return None;
-    }
-    committed(addr, rounded);
     if !SAID.swap(true, Ordering::AcqRel) {
         crate::xlog_info!(
             "sparse windows: the first title GPU heap outside the coherent window ({} MB) is at {addr:#x}, in window {}: such heaps are taken {} (XCL_SPARSE_DIVERTED_TOP=0: window 0 first) and their tiles get video memory {} (XCL_SPARSE_LAZY_TILES=0: all at the commit)",
             rounded >> 20,
             u.window_of(addr).unwrap_or(0),
             if top { "from the top of windows 1+" } else { "from window 0 first" },
-            if lazy && !NO_LAZY.load(Ordering::Acquire) { "when first written, placed on or written by a GPU command" } else { "all at the commit" }
+            if crate::gpu::uma::lazy_tiles() && !NO_LAZY.load(Ordering::Acquire) { "when first written, placed on or written by a GPU command" } else { "all at the commit" }
         );
     }
     Some((addr, rounded))
@@ -1649,6 +1661,7 @@ pub unsafe fn free(p: usize) -> bool {
     // decommitted before the address goes back: once released, another thread may get it,
     // commit it and write there
     let Some((start, len)) = u.sparse_reservation(p).filter(|&(start, _)| start == p) else { return false };
+    crate::hle::kernelx::lazy::forget(start, len);
     decommitted(start, len);
     VirtualFree(p as *mut c_void, len, MEM_DECOMMIT);
     u.sparse_release(p).is_some()
@@ -1660,6 +1673,11 @@ pub unsafe fn free(p: usize) -> bool {
 pub unsafe fn readback_after_execute(queue: &ID3D12CommandQueue, ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
+    }
+    // the CPU pages the GPU writes reach must exist before the sparse lock is taken: committing
+    // them from the copy below would fault into `sparse::committed`, which takes that lock again
+    for &(a, n) in ranges {
+        crate::hle::kernelx::lazy::ensure(a, n);
     }
     let mut g = STATE.lock().unwrap();
     let Some(s) = g.as_mut() else { return };
@@ -1689,6 +1707,9 @@ pub unsafe fn readback_now(va: usize, len: usize) {
     if len == 0 {
         return;
     }
+    // a page whose RAM waits for its first access has to be committed before the sparse lock:
+    // the copy below writes into it, and the fault handler would take that lock again
+    crate::hle::kernelx::lazy::ensure(va, len);
     let mut g = STATE.lock().unwrap();
     let Some(s) = g.as_mut() else { return };
     if s.window_index(va).is_none() {
@@ -2027,6 +2048,12 @@ pub unsafe fn before_execute(queue: &ID3D12CommandQueue, dirty: &[usize], page: 
         let holes = entry.holes;
         for idx in (0..PAGES_PER_TILE).filter(|idx| holes & (1u16 << idx) == 0) {
             let pg = t + idx * PAGE;
+            // a page whose RAM waits for its first access holds zeros: nothing to upload, and
+            // reading it here (under the sparse lock) would fault into the handler that takes
+            // the same lock
+            if crate::hle::kernelx::lazy::is_lazy(pg) {
+                continue;
+            }
             scan_page(std::slice::from_raw_parts(pg as *const u8, PAGE), pg, &mut entry.sent[idx], &mut dirty_runs);
         }
     }
@@ -2430,6 +2457,9 @@ mod tests {
             let Some(capacity) = STATE.lock().unwrap().as_ref().map(|s| s.mapped.capacity()) else { return };
             assert!(capacity >= expected_capacity);
             let (at, _) = alloc(TILE, TILE).expect("a backed graphics page");
+            // the tile is mapped when the GPU first uses the page (`XCL_SPARSE_LAZY_TILES`): a
+            // GPU command writing it is such a use
+            before_gpu_write(at, TILE);
             assert!(mapped_ranges().iter().any(|&(start, end)| start <= at && at + TILE <= end));
             assert!(free(at));
             assert!(!mapped_ranges().iter().any(|&(start, end)| start <= at && at < end));
