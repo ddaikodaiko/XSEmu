@@ -1339,6 +1339,21 @@ mod tests {
         assert_eq!(u.sparse_used(), 0);
     }
 
+    /// A sparse reservation joins the lazy set when it is made (unless the switch is off), and
+    /// releasing it forgets the pages that waited for a first CPU access.
+    #[test]
+    fn a_sparse_reservation_is_lazy_and_its_release_forgets_its_pages() {
+        let u = Uma::for_runtime(16 << 20).unwrap();
+        let (a, len) = u.sparse_alloc(GRAIN, GRAIN).unwrap();
+        if lazy_tiles() {
+            assert_eq!(u.sparse_lazy_in(a, a + len), vec![(a, len)]);
+        }
+        crate::hle::kernelx::lazy::mark_range(a, len, None);
+        assert!(crate::hle::kernelx::lazy::is_lazy(a));
+        assert_eq!(u.sparse_release(a), Some(len));
+        assert!(!crate::hle::kernelx::lazy::is_lazy(a), "a released reservation leaves no page waiting");
+    }
+
     /// Arena blocks come from XCL's pool while the title holds the rest of window 0, and go
     /// back to it when freed.
     #[test]

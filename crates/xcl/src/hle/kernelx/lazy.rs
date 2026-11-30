@@ -203,6 +203,12 @@ pub(crate) fn forget(a: usize, n: usize) {
     LAZY.write().unwrap_or_else(|e| e.into_inner()).retain(|&page, _| page < start || page >= end);
 }
 
+/// Bytes of the title's pages that are committed logically but wait for their first CPU access
+/// (`mark_range`): what the lazy-commit half of the memory policy keeps out of RAM until used.
+pub fn pending_bytes() -> u64 {
+    (LAZY.read().unwrap_or_else(|e| e.into_inner()).len() as u64) * PAGE as u64
+}
+
 /// Whether `page` waits for its first use.
 pub(crate) fn is_lazy(page: usize) -> bool {
     LAZY.read().unwrap_or_else(|e| e.into_inner()).contains_key(&page)

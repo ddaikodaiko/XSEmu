@@ -77,6 +77,27 @@ every page the title commits.
   video memory, and what gave them video memory (CPU write, placement, GPU
   command, UAV view).
 - `host.rs`'s `memory:` line reports process commit, local and non-local video
-  memory, target pages, arenas, sparse pools and slabs.
+  memory, target pages, arenas, sparse pools, slabs, and how many bytes of the
+  title's pages still wait for their first CPU access.
 - `memdiag` (`XCL_MEMDIAG`, with `XCL_MEMDIAG_CENSUS` for the walk) attributes
   committed private allocations by owner.
+
+## How to check a run
+
+1. Run once with the policy on and once with `XCL_SPARSE_LAZY_COMMIT=0`
+   `XCL_SPARSE_LAZY_TILES=0` (the old behaviour), same scene and time.
+2. In `xcl.log`, compare:
+   - `memdiag: process commit` and `memdiag: private ... in sparse windows`;
+   - the `memory:` line's process commit and the new "title pages wait for
+     their first CPU access" figure;
+   - `sparse lazy tiles:` (tiles committed without video memory) and the
+     `sparse pools ... (mapped)` figure.
+3. The expected difference: with the policy on, process commit and sparse
+   window commit are lower by the pages the title committed but never touched;
+   video memory is lower by the tiles the GPU never used. Frames should not
+   drop, and there should be no new device removal.
+4. A title that checks `VirtualQuery` for `MEM_COMMIT` may see `MEM_RESERVE`
+   for a page whose RAM waits for its first access. If that breaks a title,
+   run it with `XCL_SPARSE_LAZY_COMMIT=0` and report it: the lazy RAM half is
+   the part with that visible difference, the lazy tile half is not.
+
